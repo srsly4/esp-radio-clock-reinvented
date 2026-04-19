@@ -49,6 +49,8 @@ static EventGroupHandle_t s_wifi_event_group;
 static TaskHandle_t uart_aux_rx_task_h = NULL;
 static TaskHandle_t s_time_sync_task_h = NULL;
 
+uint8_t bt_state = BT_STATE_OFF;
+
 
 /* device name */
 static const char local_device_name[] = "Radiobudzik";
@@ -196,8 +198,8 @@ static void bt_av_hdl_stack_evt(uint16_t event, void *p_param)
         /* Get local device name */
         esp_bt_gap_get_device_name();
 
-        /* set discoverable and connectable mode, wait to be connected */
-        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+        /* Start non-discoverable; BT advertising is enabled by the ALARM button */
+        esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
         break;
     }
     /* others */
@@ -296,6 +298,18 @@ static void uart_aux_rx_task(void *arg)
                     ESP_LOGI(RX_TASK_TAG, "TIME button: requesting NTP re-sync");
                     if (s_time_sync_task_h) {
                         xTaskNotifyGive(s_time_sync_task_h);
+                    }
+                break;
+                case 0x20:
+                    if (bt_state == BT_STATE_OFF) {
+                        ESP_LOGI(RX_TASK_TAG, "ALARM button: BT on, advertising");
+                        bt_state = BT_STATE_DISCOVERABLE;
+                        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+                    } else {
+                        ESP_LOGI(RX_TASK_TAG, "ALARM button: BT off");
+                        bt_state = BT_STATE_OFF;
+                        esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+                        bt_av_disconnect();
                     }
                 break;
                 default:
@@ -504,7 +518,7 @@ void app_main() {
     pin_code[1] = '2';
     pin_code[2] = '3';
     pin_code[3] = '4';
-    esp_bt_gap_set_pin(pin_type, 4, pin_code);`
+    esp_bt_gap_set_pin(pin_type, 4, pin_code);
 
     ESP_LOGI(BT_AV_TAG, "Own address:[%s]", bda2str((uint8_t *)esp_bt_dev_get_address(), bda_str, sizeof(bda_str)));
     bt_app_task_start_up();

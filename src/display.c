@@ -21,6 +21,24 @@ static const char* TAG = "display";
 static uint8_t display_mode = DISPLAY_MODE_BOOT;
 TaskHandle_t display_task_h = NULL;
 
+/* Returns the segment-F bitmask (0b00100000) for digit 1 based on BT state.
+ * This drives the physical dot near the display:
+ *   BT_STATE_OFF          -> 0 (dot off)
+ *   BT_STATE_DISCOVERABLE -> blinks at ~1 Hz
+ *   BT_STATE_CONNECTED    -> 0b00100000 (dot on solid)
+ */
+static uint8_t get_bt_dot(void)
+{
+    switch (bt_state) {
+        case BT_STATE_CONNECTED:
+            return 0b00100000;
+        case BT_STATE_DISCOVERABLE:
+            return ((xTaskGetTickCount() / (500 / portTICK_PERIOD_MS)) % 2) ? 0b00100000 : 0;
+        default:
+            return 0;
+    }
+}
+
 static uint8_t seven_segment_digits[] = {
     0b00111111,
     0b00000110,
@@ -39,9 +57,9 @@ static uint8_t boot_anim_phase = 0;
 static void send_boot_anim_phase_to_display() {
     uint8_t data[10] = {
             0x01,
-            0b01011000, // lowercase c
+            0b01011000 | get_bt_dot(), // lowercase c + BT dot
             0x02,
-            0b01011100, // lowercase 0
+            0b01011100, // lowercase o
             0x03,
             0b00110111, // letter N
             0x04,
@@ -89,7 +107,7 @@ static void send_time_to_display() {
         0x10,
         0x01,
     };
-    data[1] = data[1] < 10 ? seven_segment_digits[data[1]] : 0b00010000;
+    data[1] = (data[1] < 10 ? seven_segment_digits[data[1]] : 0b00010000) | get_bt_dot();
     data[3] = data[3] < 10 ? seven_segment_digits[data[3]] : 0b00010000;
     data[5] = data[5] < 10 ? seven_segment_digits[data[5]] : 0b00010000;
     data[7] = data[7] < 10 ? seven_segment_digits[data[7]] : 0b00010000;
@@ -104,7 +122,7 @@ static void send_volume_to_display() {
     // send volume over uart
     uint8_t data[10] = {
         0x01,
-        0b00011100, // lowercase v/u
+        0b00011100 | get_bt_dot(), // lowercase v/u + BT dot
         0x02,
         0b01011100, // lowercase o
         0x03,
@@ -129,7 +147,11 @@ void display_task(void *arg) {
         switch (display_mode) {
             case DISPLAY_MODE_CLOCK:
                 send_time_to_display();
-                xTaskNotifyWait(0, 0, &notification, 5000 / portTICK_PERIOD_MS);
+                /* Shorten sleep when BT is blinking so the dot updates at ~1 Hz */
+                xTaskNotifyWait(0, 0, &notification,
+                    (bt_state == BT_STATE_DISCOVERABLE)
+                        ? (500 / portTICK_PERIOD_MS)
+                        : (5000 / portTICK_PERIOD_MS));
             break;
             case DISPLAY_MODE_VOLUME:
                 send_volume_to_display();

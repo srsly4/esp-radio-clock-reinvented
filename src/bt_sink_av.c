@@ -73,6 +73,7 @@ static void bt_av_hdl_avrc_tg_evt(uint16_t event, void *p_param);
  ******************************/
 
 static uint8_t is_a2dp_connected = false;
+static esp_bd_addr_t s_connected_bda = {0}; /* BDA of currently connected peer */
 static uint32_t s_pkt_cnt = 0;               /* count for audio packet */
 static esp_a2d_audio_state_t s_audio_state = ESP_A2D_AUDIO_STATE_STOPPED;
                                              /* audio stream datapath state */
@@ -259,6 +260,14 @@ uint8_t volume_get(void)
     return volume;
 }
 
+void bt_av_disconnect(void)
+{
+    if (is_a2dp_connected) {
+        ESP_LOGI(BT_AV_TAG, "Disconnecting A2DP on request");
+        esp_a2d_sink_disconnect(s_connected_bda);
+    }
+}
+
 
 
 static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
@@ -275,14 +284,21 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
         ESP_LOGI(BT_AV_TAG, "A2DP connection state: %s, [%02x:%02x:%02x:%02x:%02x:%02x]",
             s_a2d_conn_state_str[a2d->conn_stat.state], bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
         if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
-            esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
             bt_i2s_driver_uninstall();
             bt_i2s_task_shut_down();
             is_a2dp_connected = false;
+            memset(s_connected_bda, 0, sizeof(s_connected_bda));
+            /* Go discoverable again only if BT is still enabled */
+            if (bt_state == BT_STATE_CONNECTED) {
+                bt_state = BT_STATE_DISCOVERABLE;
+                esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+            }
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED){
             esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
             bt_i2s_task_start_up();
             is_a2dp_connected = true;
+            bt_state = BT_STATE_CONNECTED;
+            memcpy(s_connected_bda, a2d->conn_stat.remote_bda, sizeof(esp_bd_addr_t));
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTING) {
             bt_i2s_driver_install();
         }

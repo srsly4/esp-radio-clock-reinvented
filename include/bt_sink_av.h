@@ -23,6 +23,9 @@
 void volume_set_by_local_host(uint8_t volume);
 uint8_t volume_get(void);
 
+/* Disconnect an active A2DP connection (no-op if not connected) */
+void bt_av_disconnect(void);
+
 /**
  * @brief  callback function for A2DP sink
  *
