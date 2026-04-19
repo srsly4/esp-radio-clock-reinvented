@@ -1,0 +1,4 @@
+.pio
+build
+.vscode
+include/wifi_credentials.h
