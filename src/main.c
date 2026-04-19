@@ -47,6 +47,7 @@ static const int UART_AUX_RX_BUF_SIZE = 128;
 static EventGroupHandle_t s_wifi_event_group;
 
 static TaskHandle_t uart_aux_rx_task_h = NULL;
+static TaskHandle_t s_time_sync_task_h = NULL;
 
 
 /* device name */
@@ -210,12 +211,12 @@ static void event_handler(void* arg, esp_event_base_t event_base,
                                 int32_t event_id, void* event_data)
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        /* Driver started; connection is initiated explicitly by sync_time_once() */
+        ESP_LOGI(TAG, "WiFi STA started");
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGI(TAG,"connect to the AP fail");
-        
-        esp_wifi_connect();
-        ESP_LOGI(TAG, "retry to connect to the AP");
+        ESP_LOGI(TAG, "WiFi disconnected");
+        xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
         ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
@@ -223,7 +224,7 @@ static void event_handler(void* arg, esp_event_base_t event_base,
     }
 }
 
-void wifi_init_sta(void)
+void wifi_driver_init(void)
 {
     s_wifi_event_group = xEventGroupCreate();
 
@@ -252,41 +253,16 @@ void wifi_init_sta(void)
         .sta = {
             .ssid = WIFI_AP_NAME,
             .password = WIFI_AP_PASS,
-            /* Authmode threshold resets to WPA2 as default if password matches WPA2 standards (password len => 8).
-             * If you want to connect the device to deprecated WEP/WPA networks, Please set the threshold value
-             * to WIFI_AUTH_WEP/WIFI_AUTH_WPA_PSK and set the password with length and format matching to
-             * WIFI_AUTH_WEP/WIFI_AUTH_WPA_PSK standards.
-             */
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
             .sae_pwe_h2e = WPA3_SAE_PWE_BOTH,
             .sae_h2e_identifier = "",
         },
     };
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA) );
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config) );
-    ESP_ERROR_CHECK(esp_wifi_start() );
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "wifi_init_sta finished.");
-
-    /* Waiting until either the connection is established (WIFI_CONNECTED_BIT) or connection failed for the maximum
-     * number of re-tries (WIFI_FAIL_BIT). The bits are set by event_handler() (see above) */
-    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-            pdFALSE,
-            pdFALSE,
-            portMAX_DELAY);
-
-    /* xEventGroupWaitBits() returns the bits before the call returned, hence we can test which event actually
-     * happened. */
-    if (bits & WIFI_CONNECTED_BIT) {
-        ESP_LOGI(TAG, "connected to ap SSID:%s",
-                 WIFI_AP_NAME);
-    } else if (bits & WIFI_FAIL_BIT) {
-        ESP_LOGI(TAG, "Failed to connect to SSID:%s",
-                 WIFI_AP_NAME);
-    } else {
-        ESP_LOGE(TAG, "UNEXPECTED EVENT");
-    }
+    ESP_LOGI(TAG, "wifi_driver_init finished.");
 }
 
 static void uart_aux_rx_task(void *arg)
@@ -315,6 +291,12 @@ static void uart_aux_rx_task(void *arg)
                         vol -= 1;
                     }
                     volume_set_by_local_host(vol);
+                break;
+                case 0x22:
+                    ESP_LOGI(RX_TASK_TAG, "TIME button: requesting NTP re-sync");
+                    if (s_time_sync_task_h) {
+                        xTaskNotifyGive(s_time_sync_task_h);
+                    }
                 break;
                 default:
                 ESP_LOGI(RX_TASK_TAG, "Unknown command %x", cmd);
@@ -388,6 +370,71 @@ static void obtain_time(void)
     }
     time(&now);
     localtime_r(&now, &timeinfo);
+
+    esp_netif_sntp_deinit();
+}
+
+static void sync_time_once(void)
+{
+    const int max_attempts = 5;
+    const TickType_t retry_delay = 3000 / portTICK_PERIOD_MS;
+    const TickType_t connect_timeout = 15000 / portTICK_PERIOD_MS;
+
+    for (int attempt = 1; attempt <= max_attempts; attempt++) {
+        ESP_LOGI(TAG, "NTP sync: connecting to WiFi (attempt %d/%d)...", attempt, max_attempts);
+        xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+        esp_wifi_connect();
+
+        EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
+                WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+                pdFALSE, pdFALSE,
+                connect_timeout);
+
+        if (bits & WIFI_CONNECTED_BIT) {
+            obtain_time();
+            ESP_LOGI(TAG, "NTP sync complete");
+            esp_wifi_disconnect();
+            return;
+        }
+
+        ESP_LOGW(TAG, "WiFi connect failed (attempt %d/%d)", attempt, max_attempts);
+        esp_wifi_disconnect();
+        /* Wait before retrying; the coexist scheduler may need time to yield RF */
+        if (attempt < max_attempts) {
+            vTaskDelay(retry_delay);
+        }
+    }
+
+    ESP_LOGE(TAG, "NTP sync failed after %d attempts; time not updated", max_attempts);
+}
+
+static void daily_sync_timer_cb(void *arg)
+{
+    if (s_time_sync_task_h) {
+        xTaskNotifyGive(s_time_sync_task_h);
+    }
+}
+
+static void time_sync_task(void *arg)
+{
+    /* Initial sync on boot */
+    sync_time_once();
+    set_display_mode(DISPLAY_MODE_CLOCK);
+
+    /* Start 24-hour periodic timer */
+    esp_timer_handle_t daily_timer;
+    const esp_timer_create_args_t timer_args = {
+        .callback = daily_sync_timer_cb,
+        .name = "daily_ntp_sync",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &daily_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(daily_timer, 24ULL * 3600 * 1000000));
+
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        ESP_LOGI(TAG, "NTP re-sync triggered");
+        sync_time_once();
+    }
 }
 
 void app_main() {
@@ -400,12 +447,12 @@ void app_main() {
 
     set_display_mode(DISPLAY_MODE_BOOT);
 
-    ESP_LOGI(TAG, "ESP_WIFI_MODE_STA");
-    wifi_init_sta();
+    ESP_LOGI(TAG, "WiFi init");
+    wifi_driver_init();
 
-    obtain_time();
-
-    set_display_mode(DISPLAY_MODE_CLOCK);
+    /* Time sync task: performs initial NTP sync, then re-syncs daily.
+     * Also woken up on demand (TIME button, 0x22). */
+    xTaskCreate(time_sync_task, "time_sync_task", 4096, NULL, 5, &s_time_sync_task_h);
 
 
     ESP_LOGI(TAG, "Bluetooth setup");
@@ -457,7 +504,7 @@ void app_main() {
     pin_code[1] = '2';
     pin_code[2] = '3';
     pin_code[3] = '4';
-    esp_bt_gap_set_pin(pin_type, 4, pin_code);
+    esp_bt_gap_set_pin(pin_type, 4, pin_code);`
 
     ESP_LOGI(BT_AV_TAG, "Own address:[%s]", bda2str((uint8_t *)esp_bt_dev_get_address(), bda_str, sizeof(bda_str)));
     bt_app_task_start_up();
